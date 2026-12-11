@@ -294,6 +294,10 @@ void App::print_csv_line(uint32_t now) {
 }
 
 void App::i2c_scan() {
+  if (!i2c_ok_) {
+    con.println("I2C bus was stuck at boot: not scanned (fix the wiring, then power-cycle)");
+    return;
+  }
   con.print("I2C devices:");
   int found = 0;
   for (uint8_t a = 1; a < 127; ++a) {

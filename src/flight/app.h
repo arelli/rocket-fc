@@ -48,6 +48,7 @@ class App {
   void load_settings();
   void apply_settings();
   void init_sensors();
+  bool i2c_scan_bounded(uint32_t budget_ms);
   void retry_imu(uint32_t now);
   void init_radio();
   void init_log();
@@ -147,6 +148,9 @@ class App {
   hal::SettingsStore store_;
   uint32_t set_crc_ = 0;
   bool config_ok_ = true;           // stored settings loaded and valid
+  // False when the I2C bus was unusable at boot (lines held low, or the last
+  // boot hung in sensor init): no I2C traffic at all until the next boot.
+  bool i2c_ok_ = true;
   char config_problem_[160] = {0};  // why not (self-test FAULT 3)
   fc::Axis up_ = fc::Axis::PosX;
   // "imu upright": accelerometer samples being collected (1 s) to find the nose axis.
