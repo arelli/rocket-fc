@@ -14,5 +14,6 @@ namespace cfg {
 constexpr uint32_t kLoopMs = 10;    // 100 Hz control loop (the flight tests assume it)
 constexpr uint32_t kSlowMs = 100;   // 10 Hz: ADC, battery, continuity, console
 constexpr uint32_t kWatchdogS = 2;  // reset if the loop stalls this long
+constexpr uint32_t kBootWatchdogS = 10;  // same, during setup() (flash, radio, sensor init)
 
 }  // namespace cfg

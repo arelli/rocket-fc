@@ -32,6 +32,49 @@ fc::Vec3 along(fc::Axis a, float v) {
   return r;
 }
 
+// Set while the I2C scan and sensor init run, cleared after. Survives a
+// watchdog reset, so a boot that hung there is not repeated in a loop.
+constexpr uint32_t kI2cInitMarker = 0x12C0B007u;
+RTC_NOINIT_ATTR uint32_t g_i2c_init_marker;
+
+// Bit 0: SDA low, bit 1: SCL low, with the lines released (inputs, pull-ups on).
+uint8_t i2c_lines_low(int sda, int scl) {
+  pinMode(sda, INPUT_PULLUP);
+  pinMode(scl, INPUT_PULLUP);
+  delayMicroseconds(50);  // let the pull-ups charge the bus
+  return (digitalRead(sda) == LOW ? 1 : 0) | (digitalRead(scl) == LOW ? 2 : 0);
+}
+
+// Standard I2C bus clear: up to 9 clocks on SCL until a slave stuck mid-byte
+// releases SDA, then a STOP. Returns the lines' state afterwards (as above).
+uint8_t i2c_bus_clear(int sda, int scl) {
+  pinMode(sda, INPUT_PULLUP);
+  digitalWrite(scl, HIGH);
+  pinMode(scl, OUTPUT_OPEN_DRAIN);
+  for (int i = 0; i < 9 && digitalRead(sda) == LOW; ++i) {
+    digitalWrite(scl, LOW);
+    delayMicroseconds(5);
+    digitalWrite(scl, HIGH);
+    for (int w = 0; w < 100 && digitalRead(scl) == LOW; ++w) delayMicroseconds(10);  // clock stretch, 1 ms max
+    delayMicroseconds(5);
+  }
+  // STOP: SDA low -> high while SCL is high.
+  digitalWrite(scl, LOW);
+  delayMicroseconds(5);
+  digitalWrite(sda, LOW);
+  pinMode(sda, OUTPUT_OPEN_DRAIN);
+  delayMicroseconds(5);
+  digitalWrite(scl, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(sda, HIGH);
+  delayMicroseconds(5);
+  return i2c_lines_low(sda, scl);
+}
+
+const char* i2c_low_names(uint8_t low) {
+  return low == 3 ? "SDA+SCL" : low == 1 ? "SDA" : "SCL";
+}
+
 }  // namespace
 
 // The members are rebuilt from the stored settings in apply_settings().
@@ -55,6 +98,9 @@ void App::setup() {
   // Pyro gate low before anything else (the 100k pull-down holds it until now).
   pyro_.begin(pins::kPyroGate);
   buzzer_.begin(pins::kBuzzer, true, true);  // buzzer straight on the pin
+  // Watchdog from the start, with a boot-length timeout: a hang anywhere in
+  // setup resets instead of leaving a silent board. Tightened at the end.
+  hal::watchdog_begin(cfg::kBootWatchdogS);
 
   Serial.begin(115200);
   Serial.setTxTimeoutMs(5);  // never let a stalled USB host block the control loop
@@ -73,12 +119,14 @@ void App::setup() {
   batt_adc_.begin(pins::kBattSense, set_.batt_divider);
   pyro_adc_.begin(pins::kPyroSense, set_.pyro_divider);
 
-  Wire.begin(pins::kI2cSda, pins::kI2cScl, 400000);
-  Wire.setTimeOut(5);  // ms: a hung sensor must not stall the loop
+  hal::watchdog_feed();
   init_sensors();
+  hal::watchdog_feed();
   init_radio();
+  hal::watchdog_feed();
   init_gps();
   init_log();
+  hal::watchdog_feed();
 
   const uint32_t now = millis();
   duty_.reset(now);
@@ -166,17 +214,38 @@ void App::apply_settings() {
 }
 
 void App::init_sensors() {
-  // List everything on the bus first: tells wiring faults from driver faults.
-  con.print("I2C bus:");
-  int found = 0;
-  for (uint8_t a = 1; a < 127; ++a) {
-    Wire.beginTransmission(a);
-    if (Wire.endTransmission() == 0) {
-      con.printf(" 0x%02X", a);
-      ++found;
-    }
+  // A bus held low (unpowered sensor, short, slave stuck mid-byte) can hang the
+  // I2C driver: look at the lines before any traffic.
+  uint8_t low = i2c_lines_low(pins::kI2cSda, pins::kI2cScl);
+  if (low) {
+    con.printf("I2C bus: %s held low, trying a bus clear\n", i2c_low_names(low));
+    low = i2c_bus_clear(pins::kI2cSda, pins::kI2cScl);
   }
-  con.println(found ? "  (MPU-9250 = 0x68/0x69, BMP280 = 0x76/0x77)" : " nothing (check SDA/SCL/3V3/GND)");
+  if (low) {
+    con.printf("I2C bus stuck low (%s): sensors skipped (check 3V3/GND, shorts, pull-ups)\n",
+                  i2c_low_names(low));
+    i2c_ok_ = false;
+    return;
+  }
+  // The last boot hung in here and the watchdog reset us: don't hang again.
+  if (g_i2c_init_marker == kI2cInitMarker && reset_cause_ != fc::ResetCause::PowerOn) {
+    g_i2c_init_marker = 0;
+    con.println("I2C bus: last boot hung in sensor init (watchdog): sensors skipped until power-cycle");
+    i2c_ok_ = false;
+    return;
+  }
+
+  Wire.begin(pins::kI2cSda, pins::kI2cScl, 400000);
+  Wire.setTimeOut(5);  // ms: a hung sensor must not stall the loop
+  g_i2c_init_marker = kI2cInitMarker;
+
+  if (!i2c_scan_bounded(500)) {
+    g_i2c_init_marker = 0;
+    i2c_ok_ = false;
+    con.println("I2C bus: not answering in time: sensors skipped");
+    return;
+  }
+  hal::watchdog_feed();
 
   if (imu_.begin(&Wire, 0x68, set_.imu_dlpf) || imu_.begin(&Wire, 0x69, set_.imu_dlpf)) {
     con.printf("IMU: %s (WHO_AM_I 0x%02X)%s\n", imu_.chip_name(), imu_.who_am_i(),
@@ -186,18 +255,43 @@ void App::init_sensors() {
   } else {
     con.println("IMU: not found at 0x68 or 0x69");
   }
+  hal::watchdog_feed();
   if (baro_.begin(&Wire, set_.baro_iir, set_.baro_osr)) {
     con.printf("Baro: %s at 0x%02X\n", baro_.chip_id() == 0x60 ? "BME280" : "BMP280",
                   baro_.address());
   } else {
     con.println("Baro: not found");
   }
+  g_i2c_init_marker = 0;
+}
+
+// Lists everything on the bus: tells wiring faults from driver faults.
+// Gives up (false) when the scan takes longer than budget_ms.
+bool App::i2c_scan_bounded(uint32_t budget_ms) {
+  con.print("I2C bus:");
+  const uint32_t t0 = millis();
+  int found = 0;
+  for (uint8_t a = 1; a < 127; ++a) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      con.printf(" 0x%02X", a);
+      ++found;
+    }
+    hal::watchdog_feed();
+    if (millis() - t0 > budget_ms) {
+      con.printf(" ... stopped at 0x%02X after %lu ms (bus timeouts)\n", a,
+                    static_cast<unsigned long>(millis() - t0));
+      return false;
+    }
+  }
+  con.println(found ? "  (MPU-9250 = 0x68/0x69, BMP280 = 0x76/0x77)" : " nothing (check SDA/SCL/3V3/GND)");
+  return true;
 }
 
 // An IMU that was missing at power-up (loose wire, connected later) is looked
 // for again every 2 s while the rocket is on the ground. Never in flight.
 void App::retry_imu(uint32_t now) {
-  if (imu_.chip() != hal::Mpu9250::Chip::None) return;
+  if (!i2c_ok_ || imu_.chip() != hal::Mpu9250::Chip::None) return;
   const FlightState s = fc_.state();
   if (s != FlightState::Pad && s != FlightState::Fault && s != FlightState::Landed) return;
   if (simulating() || now - t_imu_retry_ < 2000) return;
