@@ -239,11 +239,26 @@ void App::init_sensors() {
   Wire.setTimeOut(5);  // ms: a hung sensor must not stall the loop
   g_i2c_init_marker = kI2cInitMarker;
 
-  if (!i2c_scan_bounded(500)) {
-    g_i2c_init_marker = 0;
-    i2c_ok_ = false;
-    con.println("I2C bus: not answering in time: sensors skipped");
-    return;
+  // Right after Wire.begin the first probes can each time out after ~1 s
+  // (arduino-esp32 2.0.17), then the bus is fine: one warm-up probe, a
+  // generous budget, and one driver restart + rescan before giving up.
+  // Each probe feeds the watchdog, so the 10 s boot watchdog only sees one
+  // probe at a time.
+  Wire.beginTransmission(0x68);
+  Wire.endTransmission();
+  hal::watchdog_feed();
+  if (!i2c_scan_bounded(2500)) {
+    con.println("I2C bus: restarting the I2C driver and scanning again");
+    Wire.end();
+    Wire.begin(pins::kI2cSda, pins::kI2cScl, 400000);
+    Wire.setTimeOut(5);
+    hal::watchdog_feed();
+    if (!i2c_scan_bounded(2500)) {
+      g_i2c_init_marker = 0;
+      i2c_ok_ = false;
+      con.println("I2C bus: not answering in time: sensors skipped");
+      return;
+    }
   }
   hal::watchdog_feed();
 
